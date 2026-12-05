@@ -33,6 +33,13 @@
   #connect { width:100%; padding:14px; background:var(--on); color:#fff; font-weight:600; }
   #stop { background:var(--warn); color:#fff; font-weight:700; width:100%; padding:14px; }
   #home.need { outline:3px solid var(--on); }
+  .temp { display:grid; grid-template-columns:70px 1fr 74px auto auto; gap:8px; align-items:center; margin-bottom:8px; }
+  .temp b { font-variant-numeric:tabular-nums; }
+  .temp input { width:100%; font:inherit; padding:8px; border-radius:8px; border:1px solid var(--btn);
+                background:var(--bg); color:var(--fg); }
+  .temp button, .presets button { padding:9px 12px; }
+  .presets { display:flex; gap:8px; flex-wrap:wrap; }
+  .presets button.off { background:var(--warn); color:#fff; }
   .hint { font-size:.8rem; opacity:.6; text-align:center; }
   #log { font:12px ui-monospace, monospace; max-height:90px; overflow:auto; opacity:.7; white-space:pre-wrap; }
 </style>
@@ -78,14 +85,36 @@
     </div>
   </div>
 
+  <div class="card">
+    <div class="temp">
+      <span>Nozzle</span>
+      <span><b id="tn">–</b> / <span id="tnt">0</span> °C</span>
+      <input id="in_nozzle" type="number" min="0" max="280" step="5" value="215">
+      <button id="set_nozzle">Set</button><button id="off_nozzle">Off</button>
+    </div>
+    <div class="temp">
+      <span>Bed</span>
+      <span><b id="tb">–</b> / <span id="tbt">0</span> °C</span>
+      <input id="in_bed" type="number" min="0" max="100" step="5" value="60">
+      <button id="set_bed">Set</button><button id="off_bed">Off</button>
+    </div>
+    <div class="presets">
+      <button id="pla">PLA 215 / 60</button>
+      <button id="petg">PETG 240 / 85</button>
+      <button id="heaters_off" class="off">All heaters off</button>
+    </div>
+  </div>
+
   <button id="stop">STOP (space)</button>
   <p class="hint">Hold a button or use W A S D / ↑ ↓ (this tab focused). [ ] change speed.<br>
-    Releasing, switching tabs, or closing the page stops motion.</p>
+    Releasing, switching tabs, or closing the page stops motion.<br>
+    Closing or reloading the page turns the heaters off (best effort); if the cable is pulled or the browser crashes they stay on — use “All heaters off”.</p>
   <div class="card"><div id="log"></div></div>
 </main>
 
 <script type="py">
 import asyncio
+import re
 from pyodide.ffi import create_proxy, to_js
 from pyscript import window, document
 import js
@@ -95,6 +124,8 @@ LIMITS = {"X": (0, 180), "Y": (-4, 180), "Z": (0, 180)}
 SPEEDS = [5, 15, 40, 80, 120]   # XY mm/s
 Z_MAX = 8                        # mm/s cap for Z
 TICK = 0.05
+MAX_TEMP = {"nozzle": 280, "bed": 100}   # MINI+ limits
+TEMP_POLL = 2.0                          # seconds between temperature reads (only while not jogging)
 SEG = 0.10                       # seconds of motion per queued G1
 LOOKAHEAD = 0.25                 # keep about this much motion queued
 
@@ -114,6 +145,7 @@ pos = {"X": 0.0, "Y": 0.0, "Z": 0.0}
 held = set()
 taps = set()   # presses not yet seen by the control loop (so quick taps are never lost)
 cmds = []
+temps = {"nozzle": (None, 0.0), "bed": (None, 0.0)}   # (current, target)
 state = {"speed_i": 2, "homed": False, "busy": "", "connected": False}
 port = writer = reader = None
 lines = asyncio.Queue()
@@ -188,6 +220,22 @@ async def read_pos():
     if not parse_pos(got):
         log(f"M114 gave no position: {got}")
 
+async def poll_temps():
+    got = await send("M105", timeout=2)
+    text = " ".join(got)
+    m = re.search(r"(?:^|\s)T:\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)", text)
+    if m:
+        temps["nozzle"] = (float(m.group(1)), float(m.group(2)))
+    m = re.search(r"(?:^|\s)B:\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)", text)
+    if m:
+        temps["bed"] = (float(m.group(1)), float(m.group(2)))
+
+def show_temps():
+    for name, cur_id, tgt_id in (("nozzle", "tn", "tnt"), ("bed", "tb", "tbt")):
+        cur, tgt = temps[name]
+        el(cur_id).textContent = "–" if cur is None else f"{cur:.0f}"
+        el(tgt_id).textContent = f"{tgt:.0f}"
+
 async def quickstop():
     t0 = asyncio.get_event_loop().time()
     await writer.write(encoder.encode("M410\n"))
@@ -220,13 +268,21 @@ async def control_loop():
     moving, busy_until = False, 0.0
     prev_sig, prev_vel = None, {"X": 0.0, "Y": 0.0, "Z": 0.0}
     loop = asyncio.get_event_loop()
+    last_temp = 0.0
     while state["connected"]:
         todo = cmds[:]
         cmds.clear()
         keys = set(held) | taps
         taps.clear()
         for c in todo:
-            if c == "faster":
+            if isinstance(c, tuple):          # ("temp", "nozzle"|"bed", degrees)
+                _, which, deg = c
+                deg = max(0, min(MAX_TEMP[which], int(deg)))
+                await send(f"{'M104' if which == 'nozzle' else 'M140'} S{deg}", timeout=5)
+                temps[which] = (temps[which][0], float(deg))
+                last_temp = 0.0              # refresh readout right away
+                log(f"set {which} to {deg} C")
+            elif c == "faster":
                 state["speed_i"] = min(len(SPEEDS) - 1, state["speed_i"] + 1)
             elif c == "slower":
                 state["speed_i"] = max(0, state["speed_i"] - 1)
@@ -290,6 +346,12 @@ async def control_loop():
             await quickstop()   # quick-stop: empty the planner
             moving, busy_until, prev_sig = False, 0.0, None
 
+        # Read temperatures only while idle, so the serial link stays free for motion.
+        if not moving and not keys and loop.time() - last_temp > TEMP_POLL:
+            await poll_temps()
+            last_temp = loop.time()
+        show_temps()
+
         el("px").textContent = f"{pos['X']:.1f}"
         el("py").textContent = f"{pos['Y']:.1f}"
         el("pz").textContent = f"{pos['Z']:.1f}"
@@ -332,7 +394,12 @@ for b in document.querySelectorAll(".jog"):
         b.addEventListener(ev, create_proxy(lambda e, k=k: release(k)))
     b.addEventListener("contextmenu", create_proxy(lambda e: e.preventDefault()))
 
+def typing(e):
+    return e.target is not None and e.target.tagName in ("INPUT", "TEXTAREA")
+
 def on_keydown(e):
+    if typing(e):
+        return
     if e.metaKey or e.ctrlKey or e.altKey:
         return
     key = e.key.lower()
@@ -359,6 +426,18 @@ window.addEventListener("blur", create_proxy(release_all))
 window.addEventListener("pagehide", create_proxy(release_all))
 document.addEventListener("visibilitychange", create_proxy(lambda e: release_all() if document.hidden else None))
 
+def heaters_off_on_close(evt=None):
+    """Best effort: fire the heater-off commands as the page is going away.
+    Not awaited (the page is unloading); the browser usually still delivers the write."""
+    if state["connected"] and writer is not None:
+        try:
+            writer.write(encoder.encode("M410\nM104 S0\nM140 S0\n"))
+        except Exception:
+            pass
+
+window.addEventListener("pagehide", create_proxy(heaters_off_on_close))
+window.addEventListener("beforeunload", create_proxy(heaters_off_on_close))
+
 def do_home(e):
     if window.confirm("Home all axes? Clear the bed and nozzle path first."):
         cmds.append("home")
@@ -371,6 +450,25 @@ el("slower").addEventListener("click", create_proxy(lambda e: cmds.append("slowe
 el("faster").addEventListener("click", create_proxy(lambda e: cmds.append("faster")))
 el("home").addEventListener("click", create_proxy(do_home))
 el("stop").addEventListener("click", create_proxy(do_stop))
+
+def set_temp(which, deg):
+    try:
+        cmds.append(("temp", which, float(deg)))
+    except (TypeError, ValueError):
+        log("enter a number")
+
+for which in ("nozzle", "bed"):
+    el(f"set_{which}").addEventListener("click", create_proxy(
+        lambda e, w=which: set_temp(w, el(f"in_{w}").value)))
+    el(f"off_{which}").addEventListener("click", create_proxy(lambda e, w=which: set_temp(w, 0)))
+
+def preset(n, b):
+    set_temp("nozzle", n); set_temp("bed", b)
+    el("in_nozzle").value, el("in_bed").value = n, b
+
+el("pla").addEventListener("click", create_proxy(lambda e: preset(215, 60)))
+el("petg").addEventListener("click", create_proxy(lambda e: preset(240, 85)))
+el("heaters_off").addEventListener("click", create_proxy(lambda e: (set_temp("nozzle", 0), set_temp("bed", 0))))
 log("Ready. Click 'Connect printer'.")
 </script>
 </body>
