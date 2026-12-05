@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prusa MINI+ Jog (PyScript + Web Serial)</title>
+<link rel="stylesheet" href="https://pyscript.net/releases/2025.8.1/core.css">
+<script type="module" src="https://pyscript.net/releases/2025.8.1/core.js"></script>
+<style>
+  :root { color-scheme: light dark; --bg:#f4f4f6; --fg:#1b1b1f; --card:#fff; --btn:#e3e5ea; --on:#2f6fed; --warn:#d33; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#16171a; --fg:#eceef2; --card:#212329; --btn:#30333b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px system-ui, sans-serif; background:var(--bg); color:var(--fg);
+         display:flex; justify-content:center; padding:20px; }
+  main { width:100%; max-width:520px; }
+  h1 { font-size:1.2rem; margin:0 0 12px; }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px; }
+  .pos { display:flex; justify-content:space-between; font-variant-numeric:tabular-nums; font-size:1.3rem; }
+  .pos small { display:block; font-size:.7rem; opacity:.6; }
+  .status { margin-top:8px; font-size:.85rem; opacity:.75; min-height:1.2em; }
+  .pads { display:flex; gap:24px; justify-content:center; align-items:center; }
+  .dpad { display:grid; grid-template-columns:repeat(3,76px); grid-template-rows:repeat(2,76px); gap:8px; }
+  .zpad { display:grid; grid-template-rows:repeat(2,76px); gap:8px; }
+  button { font:inherit; border:0; border-radius:12px; background:var(--btn); color:var(--fg);
+           cursor:pointer; touch-action:none; user-select:none; -webkit-user-select:none; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .jog { font-size:1.3rem; font-weight:600; width:76px; }
+  .jog.active { background:var(--on); color:#fff; }
+  .jog small { display:block; font-size:.65rem; font-weight:400; opacity:.7; }
+  .row { display:flex; gap:8px; align-items:center; }
+  .row button { padding:12px 16px; }
+  .row .grow { flex:1; text-align:center; font-variant-numeric:tabular-nums; }
+  #connect { width:100%; padding:14px; background:var(--on); color:#fff; font-weight:600; }
+  #stop { background:var(--warn); color:#fff; font-weight:700; width:100%; padding:14px; }
+  #home.need { outline:3px solid var(--on); }
+  .hint { font-size:.8rem; opacity:.6; text-align:center; }
+  #log { font:12px ui-monospace, monospace; max-height:90px; overflow:auto; opacity:.7; white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Prusa MINI+ Jog</h1>
+
+  <div class="card">
+    <button id="connect">Connect printer (USB)</button>
+    <div class="status" id="status">Not connected. Close any other program using the printer first.</div>
+  </div>
+
+  <div class="card">
+    <div class="pos">
+      <div><small>X</small><span id="px">–</span></div>
+      <div><small>Y</small><span id="py">–</span></div>
+      <div><small>Z</small><span id="pz">–</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="pads">
+      <div class="dpad">
+        <span></span><button class="jog" data-key="Y+" data-kb="w">W<small>Y+</small></button><span></span>
+        <button class="jog" data-key="X-" data-kb="a">A<small>X−</small></button>
+        <button class="jog" data-key="Y-" data-kb="s">S<small>Y−</small></button>
+        <button class="jog" data-key="X+" data-kb="d">D<small>X+</small></button>
+      </div>
+      <div class="zpad">
+        <button class="jog" data-key="Z+" data-kb="arrowup">▲<small>Z up</small></button>
+        <button class="jog" data-key="Z-" data-kb="arrowdown">▼<small>Z down</small></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <button id="slower" title="[">−</button>
+      <div class="grow">Speed <b id="speed">–</b> mm/s</div>
+      <button id="faster" title="]">+</button>
+      <button id="home">Home</button>
+    </div>
+  </div>
+
+  <button id="stop">STOP (space)</button>
+  <p class="hint">Hold a button or use W A S D / ↑ ↓ (this tab focused). [ ] change speed.<br>
+    Releasing, switching tabs, or closing the page stops motion.</p>
+  <div class="card"><div id="log"></div></div>
+</main>
+
+<script type="py">
+import asyncio
+from pyodide.ffi import create_proxy, to_js
+from pyscript import window, document
+import js
+
+BAUD = 115200
+LIMITS = {"X": (0, 180), "Y": (-4, 180), "Z": (0, 180)}
+SPEEDS = [5, 15, 40, 80, 120]   # XY mm/s
+Z_MAX = 8                        # mm/s cap for Z
+TICK = 0.05
+SEG = 0.10                       # seconds of motion per queued G1
+LOOKAHEAD = 0.25                 # keep about this much motion queued
+
+def el(i):
+    return document.getElementById(i)
+
+def log(msg):
+    box = el("log")
+    box.textContent += msg + "\n"
+    box.scrollTop = box.scrollHeight
+
+def set_status(msg):
+    el("status").textContent = msg
+
+# ---------------- state ----------------
+pos = {"X": 0.0, "Y": 0.0, "Z": 0.0}
+held = set()
+taps = set()   # presses not yet seen by the control loop (so quick taps are never lost)
+cmds = []
+state = {"speed_i": 2, "homed": False, "busy": "", "connected": False}
+port = writer = reader = None
+lines = asyncio.Queue()
+encoder, decoder = js.TextEncoder.new(), js.TextDecoder.new()
+
+# ---------------- serial (Web Serial API) ----------------
+async def read_loop():
+    buf = ""
+    try:
+        while True:
+            res = await reader.read()
+            if res.done:
+                break
+            buf += decoder.decode(res.value, to_js({"stream": True}, dict_converter=js.Object.fromEntries))
+            while "\n" in buf:
+                line, buf = buf.split("\n", 1)
+                line = line.strip()
+                if line:
+                    lines.put_nowait(line)
+    except Exception as e:
+        log(f"read loop ended: {e}")
+    state["connected"] = False
+    set_status("Disconnected.")
+
+def drain():
+    while not lines.empty():
+        lines.get_nowait()
+
+async def send(cmd, timeout=120):
+    """Send one G-code line and wait for 'ok'. Returns response lines."""
+    await writer.write(encoder.encode(cmd + "\n"))
+    out = []
+    async def wait():
+        while True:
+            line = await lines.get()
+            out.append(line)
+            if line.startswith("ok"):
+                return
+    try:
+        await asyncio.wait_for(wait(), timeout)
+    except asyncio.TimeoutError:
+        log(f"timeout waiting for ok after {cmd}")
+    return out
+
+async def settle(quiet=0.1, maxwait=2.0):
+    """Collect incoming lines until the printer has been silent for `quiet` seconds."""
+    got, end = [], asyncio.get_event_loop().time() + maxwait
+    while asyncio.get_event_loop().time() < end:
+        try:
+            got.append(await asyncio.wait_for(lines.get(), quiet))
+        except asyncio.TimeoutError:
+            break
+    return got
+
+def parse_pos(lns):
+    seen = set()
+    for line in lns:
+        for tok in line.split():
+            if tok[:2] in ("X:", "Y:", "Z:") and tok[0] not in seen:
+                try:
+                    pos[tok[0]] = float(tok[2:])
+                    seen.add(tok[0])
+                except ValueError:
+                    pass
+    return len(seen) == 3
+
+async def read_pos():
+    """Ask where the printer really is. Does not rely on counting 'ok's."""
+    await settle(0.1)
+    await writer.write(encoder.encode("M114\n"))
+    got = await settle(0.15, 3.0)
+    if not parse_pos(got):
+        log(f"M114 gave no position: {got}")
+
+async def quickstop():
+    t0 = asyncio.get_event_loop().time()
+    await writer.write(encoder.encode("M410\n"))
+    await settle(0.15, 2.0)
+    await read_pos()
+    log(f"stop+resync took {asyncio.get_event_loop().time() - t0:.2f}s")
+
+async def connect(evt=None):
+    global port, writer, reader
+    if getattr(window.navigator, "serial", None) is None:
+        set_status("This browser has no Web Serial. Use Chrome or Edge.")
+        return
+    try:
+        port = await window.navigator.serial.requestPort()
+        await port.open(to_js({"baudRate": BAUD}, dict_converter=js.Object.fromEntries))
+    except Exception as e:
+        set_status(f"Could not open port: {e}")
+        return
+    writer, reader = port.writable.getWriter(), port.readable.getReader()
+    state["connected"] = True
+    el("connect").disabled = True
+    set_status("Connected. Press Home before moving.")
+    asyncio.ensure_future(read_loop())
+    await asyncio.sleep(2)
+    drain()
+    asyncio.ensure_future(control_loop())
+
+# ---------------- control loop ----------------
+async def control_loop():
+    moving, busy_until = False, 0.0
+    prev_sig, prev_vel = None, {"X": 0.0, "Y": 0.0, "Z": 0.0}
+    loop = asyncio.get_event_loop()
+    while state["connected"]:
+        todo = cmds[:]
+        cmds.clear()
+        keys = set(held) | taps
+        taps.clear()
+        for c in todo:
+            if c == "faster":
+                state["speed_i"] = min(len(SPEEDS) - 1, state["speed_i"] + 1)
+            elif c == "slower":
+                state["speed_i"] = max(0, state["speed_i"] - 1)
+            elif c == "stop":
+                await quickstop()
+                moving, busy_until = False, 0.0
+            elif c == "home":
+                state["busy"] = "Homing..."
+                set_status("Homing...")
+                await send("G28")
+                await send("G90")
+                await read_pos()
+                state["homed"], state["busy"] = True, ""
+                moving, busy_until = False, 0.0
+                keys = set()
+
+        sp = SPEEDS[state["speed_i"]]
+        vel = {"X": 0.0, "Y": 0.0, "Z": 0.0}
+        for k in keys:
+            vel[k[0]] += 1 if k[1] == "+" else -1
+        for axis in vel:
+            if vel[axis]:
+                vel[axis] *= sp if axis != "Z" else min(Z_MAX, max(1, sp / 12))
+            lo, hi = LIMITS[axis]
+            if (vel[axis] > 0 and pos[axis] >= hi) or (vel[axis] < 0 and pos[axis] <= lo):
+                vel[axis] = 0.0
+        xy = (vel["X"] ** 2 + vel["Y"] ** 2) ** 0.5
+        if xy > sp:
+            vel["X"] *= sp / xy
+            vel["Y"] *= sp / xy
+        mag = sum(v * v for v in vel.values()) ** 0.5
+
+        now = loop.time()
+        sig = tuple((v > 0) - (v < 0) for v in vel.values())
+        if state["homed"] and mag > 0:
+            if moving and sig != prev_sig:
+                # Direction changed: drop the motion already queued in the printer so it
+                # doesn't keep going the old way. Estimate where we really are from what
+                # was still queued; the final stop does an exact M114 resync.
+                remaining = max(0.0, busy_until - now)
+                for axis in pos:
+                    lo, hi = LIMITS[axis]
+                    pos[axis] = round(min(hi, max(lo, pos[axis] - prev_vel[axis] * remaining)), 3)
+                await writer.write(encoder.encode("M410\n"))
+                await settle(0.05, 0.5)   # swallow M410's reply
+                busy_until = 0.0
+                now = loop.time()
+            prev_sig, prev_vel = sig, dict(vel)
+            while max(busy_until, now) - now < LOOKAHEAD:
+                parts = []
+                for axis, v in vel.items():
+                    if v:
+                        lo, hi = LIMITS[axis]
+                        pos[axis] = round(min(hi, max(lo, pos[axis] + v * SEG)), 3)
+                        parts.append(f"{axis}{pos[axis]}")
+                await send(f"G1 {' '.join(parts)} F{round(mag * 60)}")
+                busy_until = max(busy_until, now) + SEG
+                moving = True
+                now = loop.time()
+        elif moving:
+            await quickstop()   # quick-stop: empty the planner
+            moving, busy_until, prev_sig = False, 0.0, None
+
+        el("px").textContent = f"{pos['X']:.1f}"
+        el("py").textContent = f"{pos['Y']:.1f}"
+        el("pz").textContent = f"{pos['Z']:.1f}"
+        el("speed").textContent = str(sp)
+        el("home").classList.toggle("need", not state["homed"])
+        if not state["busy"]:
+            set_status("Moving" if moving else ("Ready" if state["homed"] else "Connected. Press Home first."))
+        await asyncio.sleep(TICK)
+
+    # connection ended: release the port
+    try:
+        reader.releaseLock(); writer.releaseLock(); await port.close()
+    except Exception:
+        pass
+
+# ---------------- UI wiring ----------------
+def refresh_buttons():
+    for b in document.querySelectorAll(".jog"):
+        b.classList.toggle("active", b.dataset.key in held)
+
+def press(k):
+    taps.add(k)
+    if k not in held:
+        held.add(k); refresh_buttons()
+
+def release(k):
+    if k in held:
+        held.discard(k); refresh_buttons()
+
+def release_all(evt=None):
+    if held:
+        held.clear(); refresh_buttons()
+
+kb = {}
+for b in document.querySelectorAll(".jog"):
+    k = b.dataset.key
+    kb[b.dataset.kb] = k
+    b.addEventListener("pointerdown", create_proxy(lambda e, b=b, k=k: (b.setPointerCapture(e.pointerId), press(k))))
+    for ev in ("pointerup", "pointercancel", "lostpointercapture"):
+        b.addEventListener(ev, create_proxy(lambda e, k=k: release(k)))
+    b.addEventListener("contextmenu", create_proxy(lambda e: e.preventDefault()))
+
+def on_keydown(e):
+    if e.metaKey or e.ctrlKey or e.altKey:
+        return
+    key = e.key.lower()
+    if key in kb:
+        e.preventDefault()
+        if not e.repeat:
+            press(kb[key])
+    elif key == "[":
+        cmds.append("slower")
+    elif key == "]":
+        cmds.append("faster")
+    elif key == " ":
+        e.preventDefault(); release_all(); cmds.append("stop")
+
+def on_keyup(e):
+    key = e.key.lower()
+    if key in kb:
+        release(kb[key])
+
+window.addEventListener("keydown", create_proxy(on_keydown))
+window.addEventListener("keyup", create_proxy(on_keyup))
+# Anything that could hide a key-release: stop.
+window.addEventListener("blur", create_proxy(release_all))
+window.addEventListener("pagehide", create_proxy(release_all))
+document.addEventListener("visibilitychange", create_proxy(lambda e: release_all() if document.hidden else None))
+
+def do_home(e):
+    if window.confirm("Home all axes? Clear the bed and nozzle path first."):
+        cmds.append("home")
+
+def do_stop(e):
+    release_all(); cmds.append("stop")
+
+el("connect").addEventListener("click", create_proxy(lambda e: asyncio.ensure_future(connect())))
+el("slower").addEventListener("click", create_proxy(lambda e: cmds.append("slower")))
+el("faster").addEventListener("click", create_proxy(lambda e: cmds.append("faster")))
+el("home").addEventListener("click", create_proxy(do_home))
+el("stop").addEventListener("click", create_proxy(do_stop))
+log("Ready. Click 'Connect printer'.")
+</script>
+</body>
+</html>
